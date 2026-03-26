@@ -6,3 +6,4 @@ captures/
 *.pyc
 .env
 config.json
+data/
