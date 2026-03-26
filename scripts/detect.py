@@ -8,13 +8,14 @@ actually changed), then runs YOLO person detection on flagged frames.
 
 Outputs:
   - Annotated frames saved to captures/
-  - Side-by-side comparison: naive (every frame) vs smart (changed frames only)
   - Stats on compute savings
+  - Optional --benchmark mode runs naive (every-frame) detection for comparison
 
 Usage:
   python detect.py --rtsp "rtsp://admin:pass@192.168.1.x:554/h264Preview_01_sub"
   python detect.py --video /path/to/test.mp4
   python detect.py --webcam 0
+  python detect.py --video test.mp4 --benchmark   # compare naive vs smart
 """
 
 import argparse
@@ -26,27 +27,38 @@ from datetime import datetime
 
 import cv2
 import numpy as np
+import torch
 from ultralytics import YOLO
 
 
 # --- Config ---
-MOTION_THRESHOLD = 25        # pixel intensity change to count as motion
-MOTION_MIN_AREA = 500        # minimum contiguous changed area (pixels)
-MOTION_FRAME_PCT = 0.5       # % of frame that must change to trigger detection
+MOTION_THRESHOLD = 8         # pixel intensity change to count as motion
+MOTION_MIN_AREA = 300        # minimum contiguous changed area (pixels) — used in contour mode
+MOTION_FRAME_PCT = 0.05      # % of changed pixels to trigger detection
 CAPTURE_DIR = Path(__file__).parent.parent / "captures"
 MODEL_SIZE = "yolov8n"       # nano — smallest, fastest. good for POC.
-CONFIDENCE = 0.4             # detection confidence threshold
+CONFIDENCE = 0.3             # detection confidence threshold
 PERSON_CLASS = 0             # COCO class 0 = person
+
+
+def auto_device() -> str:
+    """Pick the best available device."""
+    if torch.cuda.is_available():
+        name = torch.cuda.get_device_name(0)
+        print(f"CUDA available: {name}")
+        return "cuda"
+    print("No CUDA — using CPU")
+    return "cpu"
 
 
 class SmartDetector:
     """AutoGaze-inspired: detect motion first, run model only when needed."""
 
-    def __init__(self, model_name: str = MODEL_SIZE, device: str = "cpu"):
-        print(f"Loading {model_name} on {device}...")
+    def __init__(self, model_name: str = MODEL_SIZE, device: str | None = None):
+        self.device = device or auto_device()
+        print(f"Loading {model_name} on {self.device}...")
         self.model = YOLO(f"{model_name}.pt")
-        self.model.to(device)
-        self.device = device
+        self.model.to(self.device)
         self.prev_gray = None
 
         # Stats
@@ -54,32 +66,31 @@ class SmartDetector:
         self.motion_frames = 0
         self.detection_frames = 0
         self.persons_detected = 0
-        self.naive_inference_time = 0.0
         self.smart_inference_time = 0.0
+        self.naive_inference_time = 0.0
 
     def has_motion(self, frame: np.ndarray) -> tuple[bool, np.ndarray | None]:
-        """Frame differencing — is anything meaningfully different?"""
+        """Frame differencing — is anything meaningfully different?
+
+        Uses raw pixel diff count instead of contour analysis,
+        which works better with H.264 compressed RTSP sub-streams.
+        """
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        gray = cv2.GaussianBlur(gray, (21, 21), 0)
 
         if self.prev_gray is None:
             self.prev_gray = gray
             return True, None  # first frame, always process
 
         delta = cv2.absdiff(self.prev_gray, gray)
-        thresh = cv2.threshold(delta, MOTION_THRESHOLD, 255, cv2.THRESH_BINARY)[1]
-        thresh = cv2.dilate(thresh, None, iterations=2)
-
-        contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        motion_area = sum(cv2.contourArea(c) for c in contours if cv2.contourArea(c) > MOTION_MIN_AREA)
-        frame_area = frame.shape[0] * frame.shape[1]
-        motion_pct = (motion_area / frame_area) * 100
-
         self.prev_gray = gray
 
+        # Count pixels that changed more than threshold
+        changed = np.count_nonzero(delta > MOTION_THRESHOLD)
+        total = delta.size
+        motion_pct = (changed / total) * 100
+
         has_motion = motion_pct > MOTION_FRAME_PCT
-        return has_motion, thresh
+        return has_motion, None
 
     def detect_persons(self, frame: np.ndarray) -> list[dict]:
         """Run YOLO on a single frame, return person detections."""
@@ -95,22 +106,30 @@ class SmartDetector:
                     })
         return persons
 
-    def annotate_frame(self, frame: np.ndarray, persons: list[dict], mode: str = "smart") -> np.ndarray:
-        """Draw bounding boxes and label on frame."""
+    def annotate_frame(self, frame: np.ndarray, persons: list[dict],
+                       motion: bool = False, mode: str = "smart") -> np.ndarray:
+        """Draw bounding boxes, labels, and status overlay on frame."""
         annotated = frame.copy()
-        color = (0, 255, 136) if mode == "smart" else (0, 140, 255)  # green vs orange
+        color = (0, 255, 136) if mode == "smart" else (0, 140, 255)
 
         for p in persons:
             x1, y1, x2, y2 = p["bbox"]
             cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
             label = f"Person {p['confidence']:.0%}"
-            cv2.putText(annotated, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+            cv2.putText(annotated, label, (x1, y1 - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
 
-        # Mode label
-        cv2.putText(annotated, f"[{mode.upper()}]", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
+        # Status bar
+        status = f"[{mode.upper()}] F:{self.total_frames}"
+        if motion:
+            status += " | MOTION"
+        status += f" | Persons: {self.persons_detected}"
+        cv2.putText(annotated, status, (10, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+
         return annotated
 
-    def process_frame(self, frame: np.ndarray) -> dict:
+    def process_frame(self, frame: np.ndarray, benchmark: bool = False) -> dict:
         """Process one frame with smart detection. Returns results dict."""
         self.total_frames += 1
         result = {
@@ -119,7 +138,6 @@ class SmartDetector:
             "persons": [],
             "skipped": True,
             "smart_ms": 0.0,
-            "naive_ms": 0.0,
         }
 
         # --- Smart path: check motion first ---
@@ -146,30 +164,32 @@ class SmartDetector:
             result["smart_ms"] = motion_ms
             self.smart_inference_time += motion_ms
 
-        # --- Naive path: always run detection (for comparison stats) ---
-        t2 = time.perf_counter()
-        self.detect_persons(frame)  # run but discard — just timing
-        naive_ms = (time.perf_counter() - t2) * 1000
-        result["naive_ms"] = naive_ms
-        self.naive_inference_time += naive_ms
+        # --- Naive path: only when benchmarking ---
+        if benchmark:
+            t2 = time.perf_counter()
+            self.detect_persons(frame)
+            naive_ms = (time.perf_counter() - t2) * 1000
+            result["naive_ms"] = naive_ms
+            self.naive_inference_time += naive_ms
 
         return result
 
     def stats(self) -> dict:
         """Return comparison stats."""
         skip_pct = ((self.total_frames - self.motion_frames) / max(self.total_frames, 1)) * 100
-        speedup = self.naive_inference_time / max(self.smart_inference_time, 0.001)
-        return {
+        s = {
             "total_frames": self.total_frames,
             "motion_frames": self.motion_frames,
             "frames_skipped": self.total_frames - self.motion_frames,
             "skip_percentage": round(skip_pct, 1),
             "detection_frames": self.detection_frames,
             "persons_detected": self.persons_detected,
-            "naive_total_ms": round(self.naive_inference_time, 1),
             "smart_total_ms": round(self.smart_inference_time, 1),
-            "speedup": round(speedup, 1),
         }
+        if self.naive_inference_time > 0:
+            s["naive_total_ms"] = round(self.naive_inference_time, 1)
+            s["speedup"] = round(self.naive_inference_time / max(self.smart_inference_time, 0.001), 1)
+        return s
 
 
 def open_source(args) -> cv2.VideoCapture:
@@ -196,16 +216,19 @@ def open_source(args) -> cv2.VideoCapture:
     return cap
 
 
-def run(args):
+def run_cli(args):
+    """Run detection in CLI mode (original behavior)."""
     CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
-    detector = SmartDetector(device="cpu")
+    detector = SmartDetector(device=args.device)
     cap = open_source(args)
 
     max_frames = args.max_frames or float("inf")
-    save_interval = args.save_every  # save annotated frame every N detections
     saves = 0
+    benchmark = args.benchmark
 
-    print(f"\nRunning detection (max {args.max_frames or 'unlimited'} frames)...")
+    mode_label = "BENCHMARK (naive + smart)" if benchmark else "SMART (motion-gated)"
+    print(f"\nMode: {mode_label}")
+    print(f"Running detection (max {args.max_frames or 'unlimited'} frames)...")
     print("Press Ctrl+C to stop\n")
 
     try:
@@ -214,19 +237,20 @@ def run(args):
             if not ret:
                 break
 
-            result = detector.process_frame(frame)
+            result = detector.process_frame(frame, benchmark=benchmark)
 
-            # Progress update every 100 frames
             if detector.total_frames % 100 == 0:
                 s = detector.stats()
-                print(f"  Frame {s['total_frames']}: "
-                      f"skipped {s['skip_percentage']:.0f}% | "
-                      f"persons: {s['persons_detected']} | "
-                      f"speedup: {s['speedup']:.1f}x")
+                line = (f"  Frame {s['total_frames']}: "
+                        f"skipped {s['skip_percentage']:.0f}% | "
+                        f"persons: {s['persons_detected']}")
+                if "speedup" in s:
+                    line += f" | speedup: {s['speedup']:.1f}x"
+                print(line)
 
-            # Save annotated frames when persons detected
             if result["persons"] and (saves < args.max_saves):
-                annotated = detector.annotate_frame(frame, result["persons"], mode="smart")
+                annotated = detector.annotate_frame(
+                    frame, result["persons"], motion=result["has_motion"])
                 ts = datetime.now().strftime("%Y%m%d_%H%M%S")
                 path = CAPTURE_DIR / f"detect_{ts}_{detector.total_frames:06d}.jpg"
                 cv2.imwrite(str(path), annotated)
@@ -250,13 +274,13 @@ def run(args):
     print(f"  Frames with persons:      {stats['detection_frames']}")
     print(f"  Total persons detected:   {stats['persons_detected']}")
     print(f"  ")
-    print(f"  Naive (every frame):      {stats['naive_total_ms']:.0f}ms total")
     print(f"  Smart (motion-gated):     {stats['smart_total_ms']:.0f}ms total")
-    print(f"  Speedup:                  {stats['speedup']}x")
+    if "naive_total_ms" in stats:
+        print(f"  Naive (every frame):      {stats['naive_total_ms']:.0f}ms total")
+        print(f"  Speedup:                  {stats['speedup']}x")
     print(f"  Captures saved:           {saves}")
     print("=" * 60)
 
-    # Save stats to JSON
     stats_path = CAPTURE_DIR / f"stats_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     with open(stats_path, "w") as f:
         json.dump(stats, f, indent=2)
@@ -266,13 +290,20 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="GhostCam AutoGaze Demo")
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--rtsp", help="RTSP URL (e.g. rtsp://admin:pass@ip:554/h264Preview_01_sub)")
+    source.add_argument("--rtsp", help="RTSP URL")
     source.add_argument("--video", help="Path to video file")
     source.add_argument("--webcam", type=int, help="Webcam device index")
 
-    parser.add_argument("--max-frames", type=int, default=500, help="Max frames to process (default: 500)")
-    parser.add_argument("--max-saves", type=int, default=50, help="Max annotated frames to save (default: 50)")
-    parser.add_argument("--save-every", type=int, default=1, help="Save every Nth detection (default: 1)")
+    parser.add_argument("--device", default=None,
+                        help="Device: cuda, cpu, or auto-detect (default)")
+    parser.add_argument("--benchmark", action="store_true",
+                        help="Also run naive (every-frame) detection for comparison")
+    parser.add_argument("--max-frames", type=int, default=500,
+                        help="Max frames to process (default: 500)")
+    parser.add_argument("--max-saves", type=int, default=50,
+                        help="Max annotated frames to save (default: 50)")
+    parser.add_argument("--save-every", type=int, default=1,
+                        help="Save every Nth detection (default: 1)")
     args = parser.parse_args()
 
-    run(args)
+    run_cli(args)

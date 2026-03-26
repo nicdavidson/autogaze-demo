@@ -5,3 +5,4 @@ __pycache__/
 captures/
 *.pyc
 .env
+config.json

@@ -2,3 +2,6 @@ opencv-python-headless
 ultralytics
 numpy
 pillow
+torch
+flask
+python-dotenv
